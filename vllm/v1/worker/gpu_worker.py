@@ -1972,6 +1972,23 @@ class Worker(WorkerBase):
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)
 
+    def diagnostics_info(self):
+        return self.model_runner.diagnostics_engine.get_worker_info()
+
+    def diagnostics_control_vector_register(self, name: str, raw_bytes_b64: str):
+        return self.model_runner.diagnostics_engine.register_control_vector_bytes(
+            name, raw_bytes_b64
+        )
+
+    def diagnostics_control_vector_unregister(self, name: str):
+        return self.model_runner.diagnostics_engine.unregister_control_vector(name)
+
+    def diagnostics_capture(self, **kwargs):
+        return self.model_runner.diagnostics_engine.capture_hidden_states(**kwargs)
+
+    def diagnostics_logprobs(self, **kwargs):
+        return self.model_runner.diagnostics_engine.teacher_forced_logprobs(**kwargs)
+
 
 def init_worker_distributed_environment(
     vllm_config: VllmConfig,

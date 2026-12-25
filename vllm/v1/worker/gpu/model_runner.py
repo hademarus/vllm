@@ -496,6 +496,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.control_vector_runtime = ControlVectorRuntime(
             self.model, cv_reg, device=self.device
         )
+        from vllm.diagnostics import DiagnosticsEngine
+
+        self.diagnostics_engine = DiagnosticsEngine(self, self.control_vector_runtime)
 
     def _init_runtime_state(
         self,

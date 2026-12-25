@@ -31,6 +31,12 @@ def register_api_routers(
 
     register_control_vectors_api_router(app)
 
+    from vllm.entrypoints.openai.diagnostics.api_router import (
+        attach_router as register_diagnostics_api_router,
+    )
+
+    register_diagnostics_api_router(app)
+
     from vllm.entrypoints.generate.structured_decisions.api_router import (
         register_structured_decisions_api_router,
     )
