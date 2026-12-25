@@ -85,6 +85,10 @@ class BaseFrontendArgs:
     or JSON list format. Example (old format): `'name=path'` Example (new
     format): `{\"name\": \"name\", \"path\": \"lora_path\",
     \"base_model_name\": \"id\"}`"""
+    control_vector: list[str] | None = None
+    """Named runtime control vectors as `NAME=PATH` entries (GLP v1-v6 or additive GGUF)."""
+    default_control_vector: str | None = None
+    """Optional default registered control vector preset for OpenAI inference routes."""
     chat_template: str | None = None
     """The file path to the chat template, or the template in single-line form
     for the specified model."""

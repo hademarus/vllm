@@ -89,6 +89,15 @@ async def init_app_state(
     )
     await state.openai_serving_models.init_static_loras()
 
+    from vllm.control_vector import init_registry_from_env_and_args
+
+    init_registry_from_env_and_args(
+        control_vectors=getattr(args, "control_vector", None),
+        default_control_vector=getattr(args, "default_control_vector", None),
+        expected_hidden_size=vllm_config.model_config.get_hidden_size(),
+        num_layers=vllm_config.model_config.get_total_num_hidden_layers(),
+    )
+
     # Entrypoints in this app share this renderer instance.
     # Set shared chat template defaults here once at startup.
     # If an entrypoint needs different defaults, override them separately.

@@ -54,6 +54,14 @@ async def create_completion(request: CompletionRequest, raw_request: Request):
     if handler is None:
         raise NotImplementedError("The model does not support Completions API")
 
+    from vllm.entrypoints.openai.control_vectors.api_router import (
+        apply_control_vector_to_request,
+    )
+
+    cv_err = apply_control_vector_to_request(request, raw_request)
+    if cv_err is not None:
+        return JSONResponse(content=cv_err.model_dump(), status_code=cv_err.error.code)
+
     generator = await handler.create_completion(request, raw_request)
 
     if isinstance(generator, ErrorResponse):

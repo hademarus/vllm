@@ -162,6 +162,32 @@ class OpenAIServingModels:
             for lora in self.lora_requests.values()
         ]
         model_list.data.extend(lora_cards)
+
+        from vllm.control_vector import get_global_control_vector_registry
+
+        cv_reg = get_global_control_vector_registry()
+        base_name = self.base_model_paths[0].name if self.base_model_paths else ""
+        if base_name:
+            for info in cv_reg.list_infos(model_id=base_name):
+                alias_id = info.get("model_alias")
+                if alias_id:
+                    model_list.data.append(
+                        ModelCard(
+                            id=alias_id,
+                            root=base_name,
+                            parent=base_name,
+                            permission=[ModelPermission()],
+                        )
+                    )
+            if cv_reg.default_control_vector:
+                model_list.data.append(
+                    ModelCard(
+                        id=f"{base_name}@stock",
+                        root=base_name,
+                        parent=base_name,
+                        permission=[ModelPermission()],
+                    )
+                )
         return model_list
 
     async def load_lora_adapter(

@@ -482,6 +482,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 load_dummy_weights=load_dummy_weights,
             )
 
+        from vllm.control_vector import (
+            ControlVectorRuntime,
+            init_registry_from_env_and_args,
+        )
+
+        cv_reg = init_registry_from_env_and_args(
+            expected_hidden_size=self.model_config.get_hidden_size(),
+            num_layers=self.model_config.get_total_num_hidden_layers(),
+        )
+        self._cv_req_salts: dict[str, str | None] = {}
+        self._cv_req_prompt_lens: dict[str, int] = {}
+        self.control_vector_runtime = ControlVectorRuntime(
+            self.model, cv_reg, device=self.device
+        )
+
     def _init_runtime_state(
         self,
         *,
@@ -1346,6 +1361,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # from the slot index.
         for req_id in sorted(finished_req_ids):
             self._remove_request(req_id)
+            if hasattr(self, "_cv_req_salts"):
+                self._cv_req_salts.pop(req_id, None)
+                self._cv_req_prompt_lens.pop(req_id, None)
+            if getattr(self, "control_vector_runtime", None) is not None:
+                self.control_vector_runtime.forget_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:
         if self.encoder_cache is not None:
@@ -1370,6 +1390,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
+            if hasattr(self, "_cv_req_salts"):
+                self._cv_req_salts[req_id] = getattr(new_req_data, "cache_salt", None)
+                self._cv_req_prompt_lens[req_id] = int(prompt_len)
             sampling_params = new_req_data.sampling_params
             self.req_states.add_request(
                 req_id=req_id,
@@ -2236,6 +2259,32 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             input_batch, batch_desc.cg_mode == CUDAGraphMode.FULL
         )
         self.step_timing.forward_start()
+
+        if getattr(self, "control_vector_runtime", None) is not None:
+            if not dummy_run:
+                req_ids_step = list(input_batch.req_ids)
+                sched_lens = [
+                    int(scheduler_output.num_scheduled_tokens.get(rid, 0))
+                    for rid in req_ids_step
+                ]
+                comp_lens = [
+                    int(self.req_states.num_computed_tokens.np[self.req_states.req_id_to_index[rid]])
+                    if rid in self.req_states.req_id_to_index
+                    else 0
+                    for rid in req_ids_step
+                ]
+                self.control_vector_runtime.prepare_step(
+                    req_ids=req_ids_step,
+                    num_scheduled_tokens=sched_lens,
+                    num_computed_tokens=comp_lens,
+                    req_salts=self._cv_req_salts,
+                    req_prompt_lens=self._cv_req_prompt_lens,
+                    total_tokens=int(input_batch.num_tokens_after_padding),
+                    device=self.device,
+                    dummy_run=False,
+                )
+            else:
+                self.control_vector_runtime.clear_step()
 
         # Run model.
         if batch_desc.cg_mode == CUDAGraphMode.FULL:

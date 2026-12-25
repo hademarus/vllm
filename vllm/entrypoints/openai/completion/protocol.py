@@ -252,6 +252,11 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    control_vector: str | None = Field(
+        default=None,
+        description="Registered runtime control vector preset name (or null to force stock).",
+    )
+
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
