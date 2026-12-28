@@ -263,8 +263,92 @@ class DiagnosticsEngine:
                 dummy_run=False,
             )
 
+        # Temporarily wrap Attention impl.forward so attn_metadata=None executes exact
+        # in-memory causal SDPA without touching or polluting the serving KV cache.
+        saved_impls: list[tuple[Any, Any]] = []
         try:
+            import torch.nn.functional as F
             from vllm.forward_context import set_forward_context
+
+            sfc = getattr(
+                getattr(self.model_runner.vllm_config, "compilation_config", None),
+                "static_forward_context",
+                None,
+            )
+            if isinstance(sfc, dict):
+                seen_impls: set[int] = set()
+                for attn_mod in sfc.values():
+                    impl = getattr(attn_mod, "impl", None)
+                    if impl is None or id(impl) in seen_impls:
+                        continue
+                    seen_impls.add(id(impl))
+                    orig_fwd = impl.forward
+
+                    def _make_sdpa_fwd(orig_fn: Any) -> Any:
+                        def _sdpa_fwd(
+                            layer: Any,
+                            query: Any,
+                            key: Any,
+                            value: Any,
+                            kv_cache: Any,
+                            attn_metadata: Any,
+                            output: Any = None,
+                            output_scale: Any = None,
+                            output_block_scale: Any = None,
+                        ) -> Any:
+                            if attn_metadata is not None or key is None or value is None:
+                                return orig_fn(
+                                    layer,
+                                    query,
+                                    key,
+                                    value,
+                                    kv_cache,
+                                    attn_metadata,
+                                    output=output,
+                                    output_scale=output_scale,
+                                    output_block_scale=output_block_scale,
+                                )
+                            nh = int(getattr(layer, "num_heads"))
+                            nkv = int(getattr(layer, "num_kv_heads", nh))
+                            hd = int(getattr(layer, "head_size"))
+                            hd_v = int(getattr(layer, "head_size_v", hd))
+                            scale = float(getattr(layer, "scale", hd**-0.5))
+                            sw = getattr(layer, "sliding_window", None)
+                            t_q = int(query.shape[0])
+                            q_4 = query.reshape(t_q, nh, hd).transpose(0, 1).unsqueeze(0)
+                            k_4 = key.reshape(t_q, nkv, hd).transpose(0, 1).unsqueeze(0)
+                            v_4 = value.reshape(t_q, nkv, hd_v).transpose(0, 1).unsqueeze(0)
+                            if nkv != nh:
+                                rep = nh // nkv
+                                k_4 = k_4.repeat_interleave(rep, dim=1)
+                                v_4 = v_4.repeat_interleave(rep, dim=1)
+                            if isinstance(sw, tuple):
+                                sw_win = sw[0] if sw[0] and sw[0] > 0 else None
+                            elif isinstance(sw, int) and sw > 0:
+                                sw_win = sw
+                            else:
+                                sw_win = None
+                            if sw_win is not None and sw_win < t_q:
+                                idx = torch.arange(t_q, device=q_4.device)
+                                diff = idx[:, None] - idx[None, :]
+                                mask = (diff >= 0) & (diff < sw_win)
+                                out_4 = F.scaled_dot_product_attention(
+                                    q_4, k_4, v_4, attn_mask=mask, scale=scale
+                                )
+                            else:
+                                out_4 = F.scaled_dot_product_attention(
+                                    q_4, k_4, v_4, is_causal=True, scale=scale
+                                )
+                            out_t = out_4.squeeze(0).transpose(0, 1).contiguous()
+                            if output is not None:
+                                output.copy_(out_t.reshape(output.shape).to(output.dtype))
+                                return output
+                            return out_t.reshape(t_q, nh * hd_v).to(query.dtype)
+
+                        return _sdpa_fwd
+
+                    saved_impls.append((impl, orig_fwd))
+                    impl.forward = _make_sdpa_fwd(orig_fwd)
 
             with torch.inference_mode(), set_forward_context(
                 None, self.model_runner.vllm_config, num_tokens=t_len
@@ -279,6 +363,8 @@ class DiagnosticsEngine:
                     return self.model_runner.model.compute_logits(hidden)
                 return hidden
         finally:
+            for impl, orig_fwd in saved_impls:
+                impl.forward = orig_fwd
             if self.cv_runtime is not None:
                 self.cv_runtime.clear_step()
                 self.cv_runtime.forget_request(rid)
