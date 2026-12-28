@@ -2268,7 +2268,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     for rid in req_ids_step
                 ]
                 comp_lens = [
-                    int(self.req_states.num_computed_tokens.np[self.req_states.req_id_to_index[rid]])
+                    int(self.req_states.num_computed_tokens_np[self.req_states.req_id_to_index[rid]])
                     if rid in self.req_states.req_id_to_index
                     else 0
                     for rid in req_ids_step
