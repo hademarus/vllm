@@ -628,6 +628,18 @@ class ControlVector:
         h = hashlib.sha256()
         for _, raw in sorted(raw_ordered, key=lambda item: item[0]):
             h.update(raw)
+        if grouped_probes:
+            for l_idx in sorted(grouped_probes):
+                for j_idx in sorted(grouped_probes[l_idx]):
+                    h.update(
+                        np.ascontiguousarray(grouped_probes[l_idx][j_idx], dtype="<f4").tobytes()
+                    )
+        if len(grouped_gates) == 1:
+            _, g_arr_h = next(iter(grouped_gates.items()))
+            h.update(np.ascontiguousarray(g_arr_h, dtype="<f4").tobytes())
+        if grouped_mods:
+            for l_idx in sorted(grouped_mods):
+                h.update(np.ascontiguousarray(grouped_mods[l_idx], dtype="<f4").tobytes())
         computed_sha = h.hexdigest()
         declared_sha = meta.get("glp.content_sha256")
         if declared_sha is not None and str(declared_sha) != computed_sha:
@@ -781,45 +793,21 @@ class ControlVector:
                         f"{source_label}: glp.layer_biases layer {l_idx} not in tensor layers"
                     )
 
-        native_scope: str | None = None
-        legacy_scope: str | None = None
+        apply_scope = "all"
         if "glp.apply_scope" in meta:
             if spec_ver < 5 or not isinstance(meta["glp.apply_scope"], str):
                 raise ControlVectorError(f"{source_label}: invalid glp.apply_scope")
-            native_scope = meta["glp.apply_scope"].strip().lower()
-            if native_scope not in VALID_APPLY_SCOPES:
+            apply_scope = meta["glp.apply_scope"].strip().lower()
+            if apply_scope not in VALID_APPLY_SCOPES:
                 raise ControlVectorError(
-                    f"{source_label}: unsupported glp.apply_scope={native_scope!r}"
+                    f"{source_label}: unsupported glp.apply_scope={apply_scope!r}"
                 )
-        if "controlvector.apply_scope" in meta:
-            if not isinstance(meta["controlvector.apply_scope"], str):
-                raise ControlVectorError(f"{source_label}: invalid controlvector.apply_scope")
-            legacy_scope = meta["controlvector.apply_scope"].strip().lower()
-            if legacy_scope not in VALID_APPLY_SCOPES:
-                raise ControlVectorError(
-                    f"{source_label}: unsupported controlvector.apply_scope={legacy_scope!r}"
-                )
-        if native_scope is not None and legacy_scope is not None and native_scope != legacy_scope:
-            raise ControlVectorError(
-                f"{source_label}: conflicting apply_scope ({native_scope!r} vs {legacy_scope!r})"
-            )
-        apply_scope = native_scope or legacy_scope or "all"
 
-        native_pn: bool | None = None
-        legacy_pn: bool | None = None
+        preserve_norm = False
         if "glp.preserve_norm" in meta:
             if spec_ver < 5 or not isinstance(meta["glp.preserve_norm"], bool):
                 raise ControlVectorError(f"{source_label}: invalid glp.preserve_norm")
-            native_pn = meta["glp.preserve_norm"]
-        if "controlvector.preserve_norm" in meta:
-            if not isinstance(meta["controlvector.preserve_norm"], bool):
-                raise ControlVectorError(f"{source_label}: invalid controlvector.preserve_norm")
-            legacy_pn = meta["controlvector.preserve_norm"]
-        if native_pn is not None and legacy_pn is not None and native_pn != legacy_pn:
-            raise ControlVectorError(
-                f"{source_label}: conflicting preserve_norm ({native_pn!r} vs {legacy_pn!r})"
-            )
-        preserve_norm = native_pn if native_pn is not None else bool(legacy_pn or False)
+            preserve_norm = meta["glp.preserve_norm"]
         if preserve_norm and mode != "project":
             raise ControlVectorError(
                 f"{source_label}: glp.preserve_norm=true requires glp.mode='project'"
@@ -832,6 +820,10 @@ class ControlVector:
             response_knee = float(meta["glp.response_knee"])
             if not math.isfinite(response_knee) or response_knee < 0.0:
                 raise ControlVectorError(f"{source_label}: glp.response_knee must be >= 0")
+            if response_knee > 0.0 and clamp_str != "relu":
+                raise ControlVectorError(
+                    f"{source_label}: glp.response_knee > 0 requires glp.clamp='relu'"
+                )
 
         layer_knees: dict[int, float] = {}
         if "glp.layer_knees" in meta:
@@ -843,6 +835,10 @@ class ControlVector:
             for l_idx, kv in layer_knees.items():
                 if l_idx not in layers_out or kv < 0.0:
                     raise ControlVectorError(f"{source_label}: invalid glp.layer_knees[{l_idx}]")
+            if any(kv > 0.0 for kv in layer_knees.values()) and clamp_str != "relu":
+                raise ControlVectorError(
+                    f"{source_label}: glp.layer_knees > 0 require glp.clamp='relu'"
+                )
 
         gate_layer: int | None = None
         gate_vec: np.ndarray | None = None
@@ -850,22 +846,12 @@ class ControlVector:
         gate_beta = 4.0
         gate_floor = 0.05
         gate_ceil = 0.95
+        has_gate_param = "glp.gate_layer" in meta
         if len(grouped_gates) > 1:
             raise ControlVectorError(f"{source_label}: at most one gate.<L> tensor is allowed")
-        if grouped_gates:
-            gate_layer, gate_vec = next(iter(grouped_gates.items()))
-            if int(gate_vec.size) != hidden_size:
-                raise ControlVectorError(
-                    f"{source_label}: gate.{gate_layer} width {gate_vec.size} != {hidden_size}"
-                )
-            if "glp.gate_layer" in meta and _as_int(meta["glp.gate_layer"], -1) != gate_layer:
-                raise ControlVectorError(
-                    f"{source_label}: glp.gate_layer != gate.{gate_layer} tensor"
-                )
-        elif "glp.gate_layer" in meta:
-            raise ControlVectorError(f"{source_label}: glp.gate_layer present without gate.<L>")
         for gkey in ("glp.gate_bias", "glp.gate_beta", "glp.gate_floor", "glp.gate_ceil"):
             if gkey in meta:
+                has_gate_param = True
                 if spec_ver < 6 or isinstance(meta[gkey], bool):
                     raise ControlVectorError(f"{source_label}: invalid {gkey}")
                 val_f = float(meta[gkey])
@@ -874,6 +860,8 @@ class ControlVector:
                 if gkey == "glp.gate_bias":
                     gate_bias = val_f
                 elif gkey == "glp.gate_beta":
+                    if val_f < 0.0:
+                        raise ControlVectorError(f"{source_label}: glp.gate_beta must be >= 0")
                     gate_beta = val_f
                 elif gkey == "glp.gate_floor":
                     if not (0.0 <= val_f <= 1.0):
@@ -885,14 +873,37 @@ class ControlVector:
                     gate_ceil = val_f
         if gate_ceil < gate_floor:
             raise ControlVectorError(f"{source_label}: glp.gate_ceil < glp.gate_floor")
+        if grouped_gates:
+            gate_layer, gate_vec = next(iter(grouped_gates.items()))
+            if apply_scope != "decode_only":
+                raise ControlVectorError(
+                    f"{source_label}: gated files require glp.apply_scope='decode_only'"
+                )
+            if layers_out and gate_layer > min(layers_out):
+                raise ControlVectorError(
+                    f"{source_label}: gate.{gate_layer} must be <= first steered layer "
+                    f"({min(layers_out)})"
+                )
+            if int(gate_vec.size) != hidden_size:
+                raise ControlVectorError(
+                    f"{source_label}: gate.{gate_layer} width {gate_vec.size} != {hidden_size}"
+                )
+            if "glp.gate_layer" in meta and _as_int(meta["glp.gate_layer"], -1) != gate_layer:
+                raise ControlVectorError(
+                    f"{source_label}: glp.gate_layer != gate.{gate_layer} tensor"
+                )
+        elif has_gate_param:
+            raise ControlVectorError(f"{source_label}: gate parameters present without gate.<L>")
 
         mod_beta = 1.0
         if "glp.mod_beta" in meta:
             if spec_ver < 6 or mode != "project" or isinstance(meta["glp.mod_beta"], bool):
                 raise ControlVectorError(f"{source_label}: invalid glp.mod_beta")
+            if not grouped_mods:
+                raise ControlVectorError(f"{source_label}: glp.mod_beta present without mod.<L>")
             mod_beta = float(meta["glp.mod_beta"])
-            if not math.isfinite(mod_beta):
-                raise ControlVectorError(f"{source_label}: non-finite glp.mod_beta")
+            if not math.isfinite(mod_beta) or mod_beta < 0.0:
+                raise ControlVectorError(f"{source_label}: glp.mod_beta must be finite and >= 0")
         mod_biases: dict[int, float] = {}
         if "glp.mod_biases" in meta:
             if spec_ver < 6 or mode != "project":
@@ -901,9 +912,9 @@ class ControlVector:
                 )
             mod_biases = _parse_layer_map(meta["glp.mod_biases"], "glp.mod_biases")
             for l_idx in mod_biases:
-                if l_idx not in layers_out:
+                if l_idx not in grouped_mods:
                     raise ControlVectorError(
-                        f"{source_label}: glp.mod_biases layer {l_idx} not in tensor layers"
+                        f"{source_label}: glp.mod_biases layer {l_idx} has no matching mod.{l_idx}"
                     )
         for m_idx, m_vec in grouped_mods.items():
             if m_idx not in layers_out:
